@@ -549,6 +549,41 @@ def test_pending_backward_survives_compressed_inference(tracers, batch_cls):
     assert g_on.features.grad[1].abs().sum().item() > 0.0
 
 
+def test_pending_backward_survives_synchronized_stream_switch(tracers, batch_cls):
+    on, off = tracers
+    batch = _make_batch(batch_cls)
+    g = _make_grad_gaussians()
+    g_ref = _make_grad_gaussians()
+
+    out_ref = on.render(g_ref, batch, train=False, frame_id=0)
+    loss_ref = out_ref["pred_features"][0, 32, 32].sum() + out_ref["pred_opacity"][0, 32, 32].sum()
+    out = off.render(g, batch, train=False, frame_id=0)
+    assert _stats(off)["enabled"] == 0
+    loss = out["pred_features"][0, 32, 32].sum() + out["pred_opacity"][0, 32, 32].sum()
+
+    # Differentiable forward on the default stream, then a no-grad forward of
+    # the same scene on another stream after synchronizing. Backward of the
+    # first output must still use the state and stream of its own forward.
+    torch.cuda.synchronize()
+    other_stream = torch.cuda.Stream()
+    with torch.cuda.stream(other_stream), torch.no_grad():
+        off.render(g, batch, train=False, frame_id=1)
+    other_stream.synchronize()
+    torch.cuda.synchronize()
+
+    loss.backward()
+    loss_ref.backward()
+    for a, b in (
+        (g.positions.grad, g_ref.positions.grad),
+        (g.scale.grad, g_ref.scale.grad),
+        (g.density.grad, g_ref.density.grad),
+        (g.rotation.grad, g_ref.rotation.grad),
+        (g.features.grad, g_ref.features.grad),
+    ):
+        torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+    assert g.features.grad[1].abs().sum().item() > 0.0
+
+
 def test_stream_mismatch_raises(tracers, batch_cls):
     on, _ = tracers
     batch = _make_batch(batch_cls)

@@ -21,7 +21,9 @@
 #include <json/json.hpp>
 
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <utility>
 
 #ifndef GAUSSIAN_FIBER_REUSE
 #define GAUSSIAN_FIBER_REUSE 0
@@ -85,7 +87,10 @@ public:
 
 private:
     Logger m_logger;
-    std::unique_ptr<GutRenderForwardContext> m_forwardContext;
+    // Baseline forward state is kept per (device, stream): a no-grad forward on
+    // another stream must not overwrite the stream/state needed by a pending
+    // backward pass on its original stream.
+    std::map<std::pair<int, cudaStream_t>, std::unique_ptr<GutRenderForwardContext>> m_forwardContexts;
 #if GAUSSIAN_FIBER_REUSE
     // Inference-only fiber reuse state. Compressed inference writes different
     // tile indices/features than the full-particle forward, so keeping it in a

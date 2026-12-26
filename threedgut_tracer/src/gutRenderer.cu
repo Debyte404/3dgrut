@@ -875,9 +875,7 @@ threedgut::Status threedgut::GUTRenderer::validateForwardStream(int cudaDeviceIn
 }
 
 threedgut::Status threedgut::GUTRenderer::validateBackwardStream(int cudaDeviceIndex, cudaStream_t cudaStream) {
-    if (!m_forwardContext ||
-        (m_forwardContext->cudaStream != cudaStream) ||
-        (m_forwardContext->cudaDeviceIndex != cudaDeviceIndex)) {
+    if (m_forwardContexts.find(std::make_pair(cudaDeviceIndex, cudaStream)) == m_forwardContexts.end()) {
         RETURN_ERROR(m_logger, ErrorCode::BadInput,
                      "[GUTRenderer] cannot render backward, invalid forward context on device %d, cudaStream = %p.",
                      cudaDeviceIndex, cudaStream);
@@ -912,16 +910,15 @@ threedgut::Status threedgut::GUTRenderer::renderForward(const RenderParameters& 
     } else
 #endif
     {
-        if (!m_forwardContext) {
-            m_forwardContext = std::make_unique<GutRenderForwardContext>(cudaStream, cudaDeviceIndex);
-        } else {
-            // The baseline path historically accepts calls switching CUDA streams
-            // (and devices) between synchronized forwards; buffers are reused on
-            // the caller-provided stream.
-            m_forwardContext->cudaStream      = cudaStream;
-            m_forwardContext->cudaDeviceIndex = cudaDeviceIndex;
+        // Baseline state is per (device, stream), so a forward on another
+        // stream cannot invalidate a pending backward pass's state on this one.
+        const auto key = std::make_pair(cudaDeviceIndex, cudaStream);
+        auto it        = m_forwardContexts.find(key);
+        if (it == m_forwardContexts.end()) {
+            auto context = std::make_unique<GutRenderForwardContext>(cudaStream, cudaDeviceIndex);
+            it           = m_forwardContexts.emplace(key, std::move(context)).first;
         }
-        forwardContext = m_forwardContext.get();
+        forwardContext = it->second.get();
     }
     auto& ctx = *forwardContext;
 
@@ -1321,6 +1318,13 @@ threedgut::Status threedgut::GUTRenderer::renderBackward(const RenderParameters&
                                                          cudaStream_t cudaStream) {
 
     CHECK_STATUS_RETURN(validateBackwardStream(cudaDeviceIndex, cudaStream));
+    auto forwardContextIt = m_forwardContexts.find(std::make_pair(cudaDeviceIndex, cudaStream));
+    if (forwardContextIt == m_forwardContexts.end()) {
+        RETURN_ERROR(m_logger, ErrorCode::BadInput,
+                     "[GUTRenderer] cannot render backward, invalid forward context on device %d, cudaStream = %p.",
+                     cudaDeviceIndex, cudaStream);
+    }
+    auto& ctx = *forwardContextIt->second;
 
     DeviceLaunchesLogger deviceLaunchesLogger(m_logger, cudaDeviceIndex, reinterpret_cast<uint64_t>(cudaStream));
     deviceLaunchesLogger.push("render-backward");
@@ -1341,20 +1345,20 @@ threedgut::Status threedgut::GUTRenderer::renderBackward(const RenderParameters&
 
     if (!/*m_settings.perRayFeatures*/ TGUTRendererParams::PerRayParticleFeatures) {
         CHECK_STATUS_RETURN(
-            m_forwardContext->updateParticlesFeaturesGradientBuffer(numParticles * featuresDim(), cudaStream, m_logger));
+            ctx.updateParticlesFeaturesGradientBuffer(numParticles * featuresDim(), cudaStream, m_logger));
     }
 
     if (/*m_settings.renderMode == Settings::Splat*/ TGUTProjectorParams::BackwardProjection) {
         CHECK_STATUS_RETURN(
-            m_forwardContext->updateParticlesProjectionGradientBuffers(numParticles, cudaStream, m_logger));
+            ctx.updateParticlesProjectionGradientBuffers(numParticles, cudaStream, m_logger));
     }
 
     {
         const auto renderProfile = DeviceLaunchesLogger::ScopePush{deviceLaunchesLogger, "render-backward::render"};
         ::renderBackward<<<dim3{tileGrid.x, tileGrid.y, 1u}, dim3{GUTParameters::Tiling::BlockX, GUTParameters::Tiling::BlockY, 1u}, 0, cudaStream>>>(
             params,
-            (const tcnn::uvec2*)m_forwardContext->sortedTileRangeIndices.data(),
-            (const uint32_t*)m_forwardContext->sortedTileParticleIdx.data(),
+            (const tcnn::uvec2*)ctx.sortedTileRangeIndices.data(),
+            (const uint32_t*)ctx.sortedTileParticleIdx.data(),
             (const tcnn::vec3*)sensorRayOriginCudaPtr,
             (const tcnn::vec3*)sensorRayDirectionCudaPtr,
             sensorPoseToMat(sensorPoseInv),
@@ -1364,15 +1368,15 @@ threedgut::Status threedgut::GUTRenderer::renderBackward(const RenderParameters&
             featureDensityGradientCudaPtr,
             (tcnn::vec3*)worldRayOriginGradientCudaPtr,    // TODO: not implemented yet
             (tcnn::vec3*)worldRayDirectionGradientCudaPtr, // TODO: not implemented yet
-            (const tcnn::vec2*)m_forwardContext->particlesProjectedPosition.data(),
-            (const tcnn::vec4*)m_forwardContext->particlesProjectedConicOpacity.data(),
-            (const float*)m_forwardContext->particlesGlobalDepth.data(),
-            (const float*)m_forwardContext->particlesPrecomputedFeatures.data(),
+            (const tcnn::vec2*)ctx.particlesProjectedPosition.data(),
+            (const tcnn::vec4*)ctx.particlesProjectedConicOpacity.data(),
+            (const float*)ctx.particlesGlobalDepth.data(),
+            (const float*)ctx.particlesPrecomputedFeatures.data(),
             parameters.m_dptrParametersBuffer,
-            (tcnn::vec2*)m_forwardContext->particlesProjectedPositionGradient.data(),
-            (tcnn::vec4*)m_forwardContext->particlesProjectedConicOpacityGradient.data(),
-            (float*)m_forwardContext->particlesGlobalDepthGradient.data(),
-            (float*)m_forwardContext->particlesPrecomputedFeaturesGradient.data(),
+            (tcnn::vec2*)ctx.particlesProjectedPositionGradient.data(),
+            (tcnn::vec4*)ctx.particlesProjectedConicOpacityGradient.data(),
+            (float*)ctx.particlesGlobalDepthGradient.data(),
+            (float*)ctx.particlesPrecomputedFeaturesGradient.data(),
             parameters.m_dptrGradientsBuffer);
         CUDA_CHECK_STREAM_RETURN(cudaStream, m_logger);
     }
@@ -1388,13 +1392,13 @@ threedgut::Status threedgut::GUTRenderer::renderBackward(const RenderParameters&
             /*sensorWorldPosition=*/sensorPoseInverse(sensorPose).slice<0, 3>(),
             // NOTE : this sensor to world transform is used to estimate the Z-depth of the particles
             sensorPoseToMat(sensorPose),
-            (const uint32_t*)m_forwardContext->particlesTilesCount.data(),
+            (const uint32_t*)ctx.particlesTilesCount.data(),
             parameters.m_dptrParametersBuffer,
-            (const tcnn::vec2*)m_forwardContext->particlesProjectedPositionGradient.data(),
-            (const tcnn::vec4*)m_forwardContext->particlesProjectedConicOpacityGradient.data(),
-            (const float*)m_forwardContext->particlesGlobalDepthGradient.data(),
-            (const float*)m_forwardContext->particlesPrecomputedFeatures.data(),
-            (const float*)m_forwardContext->particlesPrecomputedFeaturesGradient.data(),
+            (const tcnn::vec2*)ctx.particlesProjectedPositionGradient.data(),
+            (const tcnn::vec4*)ctx.particlesProjectedConicOpacityGradient.data(),
+            (const float*)ctx.particlesGlobalDepthGradient.data(),
+            (const float*)ctx.particlesPrecomputedFeatures.data(),
+            (const float*)ctx.particlesPrecomputedFeaturesGradient.data(),
             parameters.m_dptrGradientsBuffer);
         CUDA_CHECK_STREAM_RETURN(cudaStream, m_logger);
     }

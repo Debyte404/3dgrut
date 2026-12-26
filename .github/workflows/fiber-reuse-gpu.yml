@@ -1,0 +1,74 @@
+name: Fiber reuse GPU verification
+
+# Protected maintainer workflow for GPU verification. Public pull_request
+# workflows never schedule PR code onto self-hosted runners. A maintainer must
+# dispatch this workflow manually against a PR after configuring the
+# `fiber-reuse-gpu` environment (required reviewers / restricted deployment
+# branches) and provisioning an isolated, single-use, repository-scoped GPU
+# runner with the custom label `fiber-reuse-gpu`. Do not attach generic
+# organization-wide `gpu` labels to that runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request number to verify"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  fiber-reuse-gpu:
+    name: 3DGUT fiber reuse (GPU, maintainer-dispatched)
+    runs-on: [self-hosted, linux, x64, fiber-reuse-gpu]
+    environment: fiber-reuse-gpu
+    timeout-minutes: 60
+    steps:
+      - name: Resolve pull request merge ref
+        id: ref
+        env:
+          PR: ${{ inputs.pr }}
+        run: |
+          case "$PR" in
+            ''|*[!0-9]*) echo "pr must be a numeric PR number"; exit 1 ;;
+          esac
+          echo "ref=refs/pull/${PR}/merge" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout PR merge ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ref.outputs.ref }}
+          submodules: recursive
+
+      - name: Install CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.34
+        id: cuda-toolkit
+        with:
+          cuda: "12.8.1"
+          method: network
+
+      - name: Install UV
+        uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57 # v8.0.0
+        with:
+          python-version: "3.11"
+          enable-cache: "true"
+
+      - name: Install 3DGRUT including all dependencies
+        run: |
+          git config --global --add safe.directory "$(pwd)"
+          ./install_env_uv.sh
+        env:
+          CUDA_VERSION: "12.8.1"
+
+      - name: Verify CUDA device
+        run: nvidia-smi
+
+      - name: Test 3DGUT fiber reuse (fails if CUDA cannot execute)
+        env:
+          THREEDGUT_REQUIRE_CUDA: "1"
+        run: |
+          source .venv/bin/activate
+          export TORCH_CUDA_ARCH_LIST="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1)"
+          python -m pytest threedgut_tracer/tests/test_fiber_reuse.py -v
